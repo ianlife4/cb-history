@@ -82,6 +82,9 @@
   .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--teal); }
   .pill.stale { border-color: var(--amber-dim); color: var(--amber); }
   .pill.stale .dot { background: var(--amber); }
+  .pill.bad { border-color: var(--rose); color: var(--rose); }
+  .pill.bad .dot { background: var(--rose); }
+  .pill.muted .dot { background: var(--txt-dim); }
   .btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 11px;
          border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg-elev);
          color: var(--txt-soft); font-family: var(--mono); font-size: 11px; cursor: pointer; }
@@ -90,6 +93,8 @@
   .notice { margin: 12px 0 0; padding: 8px 12px; border-radius: var(--r);
             background: rgba(245,183,51,.07); border: 1px solid var(--amber-dim);
             color: var(--amber); font-size: 12px; }
+  .notice div + div { margin-top: 4px; }
+  .notice .warn { color: var(--rose); }
 
   /* ─── 工具列 (sticky) ───────────────────────── */
   /* ⚠️ 這裡刻意不把表格包進任何 overflow 容器 ——
@@ -131,6 +136,11 @@
   td.num  { text-align: right; color: var(--txt-num); }
   td.num.dim { color: var(--txt-dim); }
   tr.fixed td.name::after { content: " 🛠"; color: var(--amber); font-size: .82em; }
+  /* 價格存疑:數字照樣顯示(不偷偷藏掉),但標紅並加「存疑」標籤,滑過看原因 */
+  tr.suspect td.num.px { color: var(--rose); }
+  .tag-suspect { display: inline-block; margin-left: 6px; padding: 0 6px; font-size: .75em;
+                 line-height: 1.5; border: 1px solid var(--rose); border-radius: var(--r-pill);
+                 color: var(--rose); cursor: help; vertical-align: 1px; }
 
   /* 區間條:低—高 落在對數刻度上的位置,並標出面額 100 */
   td.range { width: 190px; padding-right: 18px; }
@@ -186,6 +196,7 @@
 <div class="wrap">
 
   <div class="srcbar">
+    <span class="pill muted" id="checked"><span class="dot"></span><span id="checked_at">排程狀態讀取中…</span></span>
     <span class="pill" id="fresh"><span class="dot"></span><span id="updated_at">載入中…</span></span>
     <span>來源 <a href="https://cb168.netlify.app/" target="_blank" rel="noopener">cb168.netlify.app</a></span>
     <a class="btn" href="data/cb_data.csv" download>⬇ CSV</a>
@@ -199,6 +210,7 @@
     <input id="search" type="search" placeholder="搜尋代號或名稱(例如 11011、台泥、立碁)" autocomplete="off" />
     <label class="chip"><input type="checkbox" id="hide_zero" checked /> 隱藏無報價</label>
     <label class="chip"><input type="checkbox" id="only_above" /> 只看最低 ≥ 100</label>
+    <label class="chip"><input type="checkbox" id="only_suspect" /> 只看價格存疑</label>
     <span class="stats" id="stats"></span>
   </div>
 
@@ -225,7 +237,8 @@
   </div>
 
   <footer>
-    每天自動從 cb168 鏡像備份一次(資料沒變動就不會產生新的 commit,所以「資料更新」時間可能停在上次真正變動那天)。
+    每天台灣時間早上自動檢查 cb168 一次。cb168 大約每月才更新一次,所以「cb168 最後變動」停在同一天好幾週是正常的;
+    要看鏡像有沒有在跑,看「最後檢查」那顆燈。日期一律以台灣時間計算。
     原始檔與清洗後的 JSON / CSV 都公開在 <a href="https://github.com/ianlife4/cb-history" target="_blank" rel="noopener">GitHub repo</a>。
   </footer>
 </div>
@@ -234,7 +247,7 @@
 (() => {
   const $ = (s) => document.querySelector(s);
   const tbody = $('#tbody'), search = $('#search'),
-        hideZero = $('#hide_zero'), onlyAbove = $('#only_above'),
+        hideZero = $('#hide_zero'), onlyAbove = $('#only_above'), onlySuspect = $('#only_suspect'),
         stats = $('#stats'), noticeEl = $('#notice'),
         pager = $('#pager'), pgPrev = $('#pgPrev'), pgNext = $('#pgNext'), pgInfo = $('#pgInfo');
 
@@ -269,6 +282,43 @@
   const pos = (v) => Math.min(100, Math.max(0, (Math.log10(Math.max(v, 10)) - LO) / (HI - LO) * 100));
   const PAR = pos(100);
 
+  // ── 日期:一律用台灣時間算「幾天前」──────────────────────
+  // 舊寫法用經過的毫秒數 / 86400000 取整數,12/6 下午到 12/11 中午會算成 4 天,
+  // 但照台灣日曆是 5 天。這裡改成比較兩個台灣日期。
+  const TZ = 'Asia/Taipei';
+  const ymdTPE = (d) => new Intl.DateTimeFormat('en-CA',
+    { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+  const daysAgoTPE = (d) =>
+    Math.round((Date.parse(ymdTPE(new Date()) + 'T00:00:00Z') - Date.parse(ymdTPE(d) + 'T00:00:00Z')) / 86400000);
+  const dateTPE = (d) => d.toLocaleDateString('zh-Hant', { timeZone: TZ });
+  const timeTPE = (d) => d.toLocaleString('zh-Hant',
+    { timeZone: TZ, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+
+  // ── 新鮮度門檻 ─────────────────────────────────────────
+  // cb168 不是日更。鏡像 repo 的 commit 紀錄顯示它大約每月更新一次
+  // (2026-05-12 → 06-15 → 08-01 → 09-16 → 10-03 → 11-06 → 12-06,間隔 17–47 天)。
+  // 所以「來源幾天沒變」不能拿來判斷故障,要分開看兩件事:
+  //   1) 我們的排程有沒有在跑(GitHub Actions 最後一次成功時間)→ 超過 CHECK_STALE_DAYS 天沒成功就紅燈
+  //   2) cb168 本身多久沒新資料 → 超過 SOURCE_QUIET_DAYS 天(比歷來最長間隔再多一點)才紅燈
+  const CHECK_STALE_DAYS = 2;
+  const SOURCE_QUIET_DAYS = 50;
+  const RUNS_API = 'https://api.github.com/repos/ianlife4/cb-history/actions/workflows/daily-fetch.yml/runs?per_page=10';
+
+  // ── 價格存疑 ───────────────────────────────────────────
+  // 數值原樣顯示(那是 cb168 給的),但明顯不合理的標成「存疑」並寫出原因。
+  // LOW_SUSPECT:CB 以面額 100 附近掛牌,整個掛牌期間的「最低價」超過 400 幾乎不可能
+  // (全表合理資料的最低價最高約 265)。
+  const LOW_SUSPECT = 400;
+  function suspectReason(lo, hi) {
+    const hasLo = lo > 0, hasHi = hi > 0;
+    if (!hasLo && !hasHi) return null;                 // 無報價,另由「隱藏無報價」處理
+    if (!hasLo || !hasHi) return '只有一邊有價格,另一邊是 0 或空白';
+    if (lo > hi) return '掛牌最低高於掛牌最高,不可能';
+    if (lo > LOW_SUSPECT) return '掛牌最低 ' + lo + ' 遠高於面額 100,CB 整段掛牌期間的最低價幾乎不會這麼高,疑似來源打錯';
+    if (lo === hi) return '最高等於最低,可能整段期間只有一筆成交,或來源填了預設值';
+    return null;
+  }
+
   function rangeBar(lo, hi) {
     if (!(lo > 0) || !(hi > 0)) return '<div class="rb"><div class="track"></div></div>';
     const a = pos(lo), b = pos(hi);
@@ -287,6 +337,7 @@
       String(r['代號']).includes(q) || String(r['名稱'] || '').toLowerCase().includes(q));
     if (hideZero.checked) rows = rows.filter(r => r._quoted);
     if (onlyAbove.checked) rows = rows.filter(r => r._quoted && r['掛牌最低'] >= 100);
+    if (onlySuspect.checked) rows = rows.filter(r => r._suspect);
 
     rows = rows.slice().sort((a, b) => {
       let av = a[sortKey], bv = b[sortKey];
@@ -327,14 +378,16 @@
     for (const r of view) {
       const tr = document.createElement('tr');
       if (fixedCodes.has(r['代號'])) tr.classList.add('fixed');
+      if (r._suspect) tr.classList.add('suspect');
       const lo = r['掛牌最低'], hi = r['掛牌最高'];
+      const tag = r._suspect ? `<span class="tag-suspect" title="${esc(r._suspect)}">存疑</span>` : '';
       tr.innerHTML =
         `<td class="code">${esc(fmt(r['代號']))}</td>` +
-        `<td class="name">${esc(fmt(r['名稱']))}</td>` +
+        `<td class="name">${esc(fmt(r['名稱']))}${tag}</td>` +
         // 手機:整格留空,不建區間條的 4 個 div(該欄本來就被 CSS 隱藏)
         `<td class="range">${isMobile ? '' : rangeBar(lo, hi)}</td>` +
-        `<td class="num${r._quoted ? '' : ' dim'}">${esc(fmt(lo))}</td>` +
-        `<td class="num${r._quoted ? '' : ' dim'}">${esc(fmt(hi))}</td>` +
+        `<td class="num px${r._quoted ? '' : ' dim'}">${esc(fmt(lo))}</td>` +
+        `<td class="num px${r._quoted ? '' : ' dim'}">${esc(fmt(hi))}</td>` +
         `<td class="num${r._amp == null ? ' dim' : ''}">${r._amp == null ? '—' : r._amp.toFixed(1) + '%'}</td>`;
       frag.appendChild(tr);
     }
@@ -370,6 +423,7 @@
   });
   hideZero.addEventListener('change', function(){ page = 0; render(); });
   onlyAbove.addEventListener('change', function(){ page = 0; render(); });
+  onlySuspect.addEventListener('change', function(){ page = 0; render(); });
   pgPrev.addEventListener('click', function(){ if (page > 0) { page--; render(); window.scrollTo(0,0); } });
   pgNext.addEventListener('click', function(){ page++; render(); window.scrollTo(0,0); });
   // 轉螢幕方向 / 改視窗寬度時,分頁與區間條的策略要跟著換
@@ -389,6 +443,40 @@
   const freshness = fetch('data/last_change.json' + bust)
     .then(r => r.ok ? r.json() : null).catch(() => null);
 
+  // 排程健康度:直接問 GitHub Actions 最後一次跑的結果(公開 repo,不需登入)。
+  // 不另外寫 heartbeat 檔,是為了維持「資料沒變就沒有 commit」的設計。
+  // 拿不到(未登入 API 每小時 60 次的上限、離線)就只顯示「無法取得」,不亂報警。
+  fetch(RUNS_API, { headers: { 'Accept': 'application/vnd.github+json' } })
+    .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+    .then(j => {
+      const runs = (j.workflow_runs || []).filter(x => x.status === 'completed');
+      const pill = $('#checked'), el = $('#checked_at');
+      pill.classList.remove('muted');
+      const lastOk = runs.find(x => x.conclusion === 'success');
+      const latest = runs[0];
+      if (latest && latest.conclusion !== 'success') {
+        pill.classList.add('bad');
+        el.textContent = '最近一次抓取失敗 ' + timeTPE(new Date(latest.updated_at));
+        pill.title = '排程有跑但沒成功,表格可能不是 cb168 最新的資料。到 GitHub repo 的 Actions 看錯誤訊息。' +
+          (lastOk ? ' 上次成功:' + timeTPE(new Date(lastOk.updated_at)) : '');
+        return;
+      }
+      if (!lastOk) { pill.classList.add('bad'); el.textContent = '排程沒有成功紀錄'; return; }
+      const t = new Date(lastOk.updated_at), n = daysAgoTPE(t);
+      if (n > CHECK_STALE_DAYS) {
+        pill.classList.add('bad');
+        el.textContent = '排程已 ' + n + ' 天沒跑成功(最後 ' + timeTPE(t) + ')';
+        pill.title = 'GitHub Actions 每天該跑一次。超過 ' + CHECK_STALE_DAYS + ' 天沒成功,可能被停用或一直失敗。';
+      } else {
+        el.textContent = '最後檢查 ' + timeTPE(t) + ' 正常';
+        pill.title = '每天自動到 cb168 抓一次,這是最後一次成功抓取的台灣時間。';
+      }
+    })
+    .catch(() => {
+      $('#checked_at').textContent = '排程狀態暫時無法取得';
+      $('#checked').title = 'GitHub API 暫時讀不到(可能是每小時次數上限),不代表排程有問題。';
+    });
+
   fetch('data/cb_data.json' + bust)
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(async (d) => {
@@ -400,36 +488,53 @@
         r._quoted = (lo > 0) && (hi > 0);
         // 高/低 皆為 0 的 5 筆若直接相除會得到 NaN,再流進排序與中位數就會壞掉
         r._amp = r._quoted ? (hi / lo - 1) * 100 : null;
+        r._suspect = suspectReason(lo, hi);
       }
 
       const quoted = allItems.filter(r => r._quoted);
       $('#k_total').innerHTML = allItems.length + '<small>檔</small>';
       $('#k_quoted').innerHTML = quoted.length + '<small>檔</small>';
-      $('#k_above').innerHTML = quoted.filter(r => r['掛牌最低'] >= 100).length + '<small>檔</small>';
-      const mAmp = median(quoted.map(r => r._amp));
+      // 「最低 ≥ 100」與振幅中位不吃存疑列(例如一筆 693 的最低價會被算進「最低 ≥ 100」)
+      const clean = quoted.filter(r => !r._suspect);
+      $('#k_above').innerHTML = clean.filter(r => r['掛牌最低'] >= 100).length + '<small>檔</small>';
+      const mAmp = median(clean.map(r => r._amp));
       $('#k_amp').innerHTML = (mAmp == null ? '—' : mAmp.toFixed(1)) + '<small>%</small>';
 
       const meta = await freshness;
       const el = $('#updated_at'), pill = $('#fresh');
       if (meta && meta.changed_at) {
         const dt = new Date(meta.changed_at);
-        const days = (Date.now() - dt.getTime()) / 86400000;
-        el.textContent = '資料更新 ' + dt.toLocaleDateString('zh-Hant');
-        if (days > 3) {
-          pill.classList.add('stale');
-          pill.title = '距今 ' + Math.floor(days) + ' 天。cb168 沒有新資料時本來就不會更新,不一定是故障。';
-          el.textContent += '(' + Math.floor(days) + ' 天前)';
+        const days = daysAgoTPE(dt);
+        el.textContent = 'cb168 最後變動 ' + dateTPE(dt) + '(' + (days === 0 ? '今天' : days + ' 天前') + ')';
+        if (days > SOURCE_QUIET_DAYS) {
+          pill.classList.add('bad');
+          el.textContent += ',超過平常的更新週期';
+          pill.title = 'cb168 大約每月更新一次,歷來最長間隔 47 天。已經 ' + days +
+            ' 天沒新資料,來源可能停更了,近期掛牌的 CB 高低點不可信。';
+        } else {
+          pill.title = 'cb168 大約每月更新一次(過去間隔 17–47 天),這段期間沒變動是正常的。' +
+            '要看鏡像有沒有在跑,看旁邊「最後檢查」。';
         }
       } else {
         el.textContent = '資料更新時間不詳';
         pill.classList.add('stale');
       }
 
+      const notes = [];
       if (fixedCodes.size > 0) {
         const list = (d.fixes_applied || []).map(f => `${f.code}「${f.fixed}」`).join('、');
+        notes.push('<div>🛠 <b>部分公司名稱經人工校正</b>:' + esc(list) +
+          '。原始檔這幾筆的中文名有編碼損毀,已比對公開資訊後修正,表格中以 🛠 標記。</div>');
+      }
+      const sus = allItems.filter(r => r._suspect);
+      if (sus.length > 0) {
+        const list = sus.map(r => `${r['代號']} ${String(r['名稱'] || '').trim()}`).join('、');
+        notes.push('<div class="warn"><b>' + sus.length + ' 筆價格存疑</b>:' + esc(list) +
+          '。數字是 cb168 原檔的值,看起來不合理,表格中標「存疑」(滑過看原因),也不計入上方統計。</div>');
+      }
+      if (notes.length) {
         noticeEl.style.display = 'block';
-        noticeEl.innerHTML = '🛠 <b>部分公司名稱經人工校正</b>:' + esc(list) +
-          '。原始檔這幾筆的中文名有編碼損毀,已比對公開資訊後修正,表格中以 🛠 標記。';
+        noticeEl.innerHTML = notes.join('');
       }
       render();
     })
