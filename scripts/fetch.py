@@ -29,6 +29,37 @@ KNOWN_FIXES: dict[int, str] = {
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
+# 價格存疑規則,與 index.html 的 suspectReason() 保持一致。
+# 只在 GitHub Actions log 裡留警告,不改數字、不讓排程失敗。
+LOW_SUSPECT = 400
+
+
+def suspect_reason(lo, hi) -> str | None:
+    has_lo = isinstance(lo, (int, float)) and lo > 0
+    has_hi = isinstance(hi, (int, float)) and hi > 0
+    if not has_lo and not has_hi:
+        return None
+    if not has_lo or not has_hi:
+        return "只有一邊有價格"
+    if lo > hi:
+        return "最低高於最高"
+    if lo > LOW_SUSPECT:
+        return f"最低 {lo} 遠高於面額 100"
+    if lo == hi:
+        return "最高等於最低"
+    return None
+
+
+def report_suspects(items: list[dict]) -> None:
+    n = 0
+    for d in items:
+        why = suspect_reason(d["掛牌最低"], d["掛牌最高"])
+        if why:
+            n += 1
+            print(f"::warning::價格存疑 {d['代號']} {str(d['名稱']).strip()}: "
+                  f"低 {d['掛牌最低']} / 高 {d['掛牌最高']} ({why})")
+    print(f"[check] {n} 筆價格存疑")
+
 
 def download_xlsx(dest: Path) -> None:
     print(f"[fetch] GET {URL}")
@@ -134,6 +165,7 @@ def main() -> int:
         download_xlsx(xlsx_path)
         header, items, fixes_applied = parse_xlsx(xlsx_path)
         write_outputs(header, items, fixes_applied)
+        report_suspects(items)
         print(f"[done] OK")
         return 0
     except Exception as e:
